@@ -1,0 +1,13 @@
+#Tmp
+*~
+
+#PyCharm
+.idea/
+
+# Output
+*.npy
+
+# Build
+dist/
+rainbow.egg-info/
+rainbow.sif
