@@ -307,10 +307,15 @@ class PER:
             self.state_mem = np.zeros((self.storage_size, 3, self.imagex, self.imagey), dtype=np.uint8)
         else:
             self.state_mem = np.zeros((self.storage_size, self.imagex, self.imagey), dtype=np.uint8)
-        self.action_mem = np.zeros(self.storage_size, dtype=np.int64)
-        self.reward_mem = np.zeros(self.storage_size, dtype=float)
-        self.done_mem = np.zeros(self.storage_size, dtype=bool)
-        self.trun_mem = np.zeros(self.storage_size, dtype=bool)
+        # one extra slot at index storage_size acts as a zero-reward sentinel for n-step
+        # padding: ring indices wrap mod storage_size, so it can never be overwritten.
+        # trun=True guarantees reward accumulation stops there if it is ever read.
+        self.action_mem = np.zeros(self.storage_size + 1, dtype=np.int64)
+        self.reward_mem = np.zeros(self.storage_size + 1, dtype=float)
+        self.done_mem = np.zeros(self.storage_size + 1, dtype=bool)
+        self.trun_mem = np.zeros(self.storage_size + 1, dtype=bool)
+        self.pad_idx = self.storage_size
+        self.trun_mem[self.pad_idx] = True
 
         # everything here is stored as ints as they are just pointers to the actual memory
         # reward contains N values. The first value contains the action. The set of N contains the pointers for both
@@ -377,9 +382,10 @@ class PER:
 
             # Reward array
 
+            # pad short windows with pointers to the sentinel slot, not slot 0
             reward_array = self.reward_buffer[stream][:]
             while len(reward_array) < self.n_step:
-                reward_array.extend([0])
+                reward_array.append(self.pad_idx)
 
             # Add the experience
             try:
@@ -485,7 +491,9 @@ class PER:
 
         # apply n_step cumulation to rewards and dones
         if self.n_step > 1:
-            rewards, dones = self.compute_discounted_rewards_batch(rewards, dones, truns)
+            rewards, dones, discounts = self.compute_discounted_rewards_batch(rewards, dones, truns)
+        else:
+            discounts = np.full(len(rewards), self.gamma)
 
         # Compute importance-sampling weights w
         weights = (self.capacity * probs) ** -self.beta
@@ -505,9 +513,10 @@ class PER:
         rewards = torch.tensor(rewards, dtype=torch.float32, device=self.device)
         dones = torch.tensor(dones, dtype=torch.bool, device=self.device)
         actions = torch.tensor(actions, dtype=torch.int64, device=self.device)
+        discounts = torch.tensor(discounts, dtype=torch.float32, device=self.device)
 
         # return batch
-        return tree_idxs, states, actions, rewards, n_states, dones, weights
+        return tree_idxs, states, actions, rewards, n_states, dones, weights, discounts
 
     def compute_discounted_rewards_batch(self, rewards_batch, dones_batch, truns_batch):
         """
@@ -520,10 +529,13 @@ class PER:
         Returns:
         np.ndarray: 1D array of discounted rewards for each element in the batch
         np.ndarray: 1D array of cumulative dones (True if any done is True in the sequence)
+        np.ndarray: 1D array of bootstrap discounts (gamma^k, where k is the number of
+                    real steps to the bootstrap state - k < n when truncated early)
         """
         batch_size, n_step = rewards_batch.shape
         discounted_rewards = np.zeros(batch_size)
         cumulative_dones = np.zeros(batch_size, dtype=bool)
+        discounts = np.full(batch_size, self.gamma ** n_step)
 
         for i in range(batch_size):
             cumulative_discount = 1
@@ -533,10 +545,13 @@ class PER:
                     cumulative_dones[i] = True
                     break
                 elif truns_batch[i, j] == 1:
+                    # truncated after j+1 real steps: n_state is the final observation,
+                    # so bootstrap with gamma^(j+1) rather than gamma^n
+                    discounts[i] = cumulative_discount * self.gamma
                     break
                 cumulative_discount *= self.gamma
 
-        return discounted_rewards, cumulative_dones
+        return discounted_rewards, cumulative_dones, discounts
 
     def update_priorities(self, idxs, priorities):
         priorities = priorities + self.eps
@@ -715,7 +730,7 @@ class Agent:
         if self.grad_steps % self.replace_target_cnt == 0:
             self.replace_target_network()
 
-        idxs, states, actions, rewards, next_states, dones, weights = self.memory.sample(self.batch_size)
+        idxs, states, actions, rewards, next_states, dones, weights, discounts = self.memory.sample(self.batch_size)
 
         # use this code to check your states are correct if applying to a custom env
         # If you apply Rainbow to a custom env and don't check your states first, you are killing both
@@ -753,7 +768,7 @@ class Agent:
             next_best_distr = next_best_distr_v.data.cpu()
 
             proj_distr = distr_projection(next_best_distr, rewards.cpu(), dones.cpu(), self.Vmin, self.Vmax,
-                                          self.N_ATOMS, self.gamma ** self.n)
+                                          self.N_ATOMS, discounts.cpu())
 
             proj_distr_v = proj_distr.to(self.net.device)
 
@@ -779,7 +794,9 @@ class Agent:
 def distr_projection(next_distr, rewards, dones, Vmin, Vmax, n_atoms, gamma):
     """
     Perform distribution projection aka Catergorical Algorithm from the
-    "A Distributional Perspective on RL" paper
+    "A Distributional Perspective on RL" paper.
+    gamma may be a scalar or a per-sample (batch,) tensor of bootstrap discounts
+    (gamma^k for k-step windows cut short by truncation).
     """
     batch_size = len(rewards)
     proj_distr = T.zeros((batch_size, n_atoms), dtype=T.float32)
@@ -1066,8 +1083,7 @@ def main():
             print("Evaluating")
 
             # Save model
-            if not testing and (current_eval + 1) == 1 or (current_eval + 1) == 10 or (current_eval + 1) == 50\
-                    or (current_eval + 1) == 100 or (current_eval + 1) == 150 or (current_eval + 1) == 200:
+            if not testing and (current_eval + 1) in (1, 10, 50, 100, 150, 200):
                 agent.save_model()
 
             fname = agent_name + "Experiment.npy"

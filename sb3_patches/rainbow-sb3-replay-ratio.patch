@@ -1,0 +1,170 @@
+From 3442155eaafff6bf875042daffd6b434135e0d12 Mon Sep 17 00:00:00 2001
+From: VIPTankz <41129056+VIPTankz@users.noreply.github.com>
+Date: Thu, 6 Aug 2026 15:56:27 +0100
+Subject: [PATCH 2/2] Restore Rainbow's replay ratio, invariant to env count
+
+Replace the spi parameter with replay_ratio: gradient steps per environment
+transition, default 0.25 (the Rainbow paper's one batch-32 update every 4
+agent steps). train_freq and gradient_steps are derived from
+replay_ratio * n_envs at construction:
+
+- 64 envs: collect 1 vector step, then 16 gradient steps of batch 32
+- 4 envs: 1 gradient step per vector step
+- 1 env: 1 gradient step every 4 vector steps (paper cadence exactly)
+
+Previously train_freq=(16, "step") with gradient_steps=16 gave 16 gradient
+steps per 1024 transitions at 64 envs - 1/16th of the paper's training per
+frame - and the ratio silently changed with every env count.
+
+Env counts that cannot hit the ratio exactly emit a warning stating the
+effective ratio used. The target-network replace period in main.py is now
+frames/4 * replay_ratio (2000 gradient steps for 32k frames), which is
+likewise env-count invariant.
+
+Also seed test_agent_vs_rainbow_sanity: it compares action histograms of
+two independently-initialized noisy-net policies over 300 steps against a
+loose threshold, which is flaky (~1 in 3 failures observed) without
+deterministic seeding.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+---
+ sb3_contrib/rainbow/main.py    | 15 +++++++++------
+ sb3_contrib/rainbow/rainbow.py | 32 +++++++++++++++++++++++++-------
+ tests/test_rainbow.py          | 10 ++++++++--
+ 3 files changed, 42 insertions(+), 15 deletions(-)
+
+diff --git a/sb3_contrib/rainbow/main.py b/sb3_contrib/rainbow/main.py
+index 751fbd9..72946c9 100644
+--- a/sb3_contrib/rainbow/main.py
++++ b/sb3_contrib/rainbow/main.py
+@@ -270,7 +270,9 @@ def main():
+     parser.add_argument('--target_replace_frames', type=int, default=32_000)  # target network update frequency in frames
+     parser.add_argument('--linear_size', type=int, default=512)  # linear size of the network
+     parser.add_argument('--per_alpha', type=float, default=0.5)  # priority exponent for PER
+-    parser.add_argument('--spi', type=int, default=16)  # Samples per insert ratio (SPI). This is the same as Rainbow DQN.
++    # gradient steps per env-transition. Rainbow paper: one batch-32 update every
++    # 4 agent steps -> 0.25. With 64 envs this is 16 gradient steps per vector step.
++    parser.add_argument('--replay_ratio', type=float, default=0.25)
+ 
+     args = parser.parse_args()
+ 
+@@ -281,9 +283,10 @@ def main():
+     game = args.game
+     envs = args.envs
+     bs = args.bs
+-    # convert target-replace period from environment frames to gradient steps.
+-    # frames / 4 -> env-steps; / envs -> main-loop iterations; * spi -> gradient steps.
+-    c = int((args.target_replace_frames / 4) * args.spi / envs)
++    # convert target-replace period from environment frames to gradient steps:
++    # frames / 4 -> env-steps; * replay_ratio -> gradient steps. 32k frames at the
++    # paper's ratio = 2000 gradient steps, independent of env count.
++    c = int((args.target_replace_frames / 4) * args.replay_ratio)
+     lr = args.lr
+ 
+     num_eval_episodes = args.num_eval_episodes
+@@ -297,7 +300,7 @@ def main():
+     linear_size = args.linear_size
+     total_steps = args.frames // 4
+     per_alpha = args.per_alpha
+-    spi = args.spi
++    replay_ratio = args.replay_ratio
+ 
+     lr_str = "{:e}".format(lr)
+     lr_str = str(lr_str).replace(".", "").replace("0", "")
+@@ -372,7 +375,7 @@ def main():
+         per_alpha=per_alpha,
+         n=nstep,
+         grad_clip=grad_clip,
+-        spi=spi,
++        replay_ratio=replay_ratio,
+         learning_starts=20000,
+         buffer_size=1048576,
+         batch_size=bs,
+diff --git a/sb3_contrib/rainbow/rainbow.py b/sb3_contrib/rainbow/rainbow.py
+index 9933b24..6de0c46 100644
+--- a/sb3_contrib/rainbow/rainbow.py
++++ b/sb3_contrib/rainbow/rainbow.py
+@@ -19,7 +19,7 @@ class Rainbow(OffPolicyAlgorithm):
+         max_mem_size=None,
+         n=3,
+         grad_clip=10,
+-        spi=16,
++        replay_ratio=0.25,
+         learning_rate=6.25e-5,
+         buffer_size=1_000_000,
+         learning_starts=20000,
+@@ -32,9 +32,6 @@ class Rainbow(OffPolicyAlgorithm):
+         policy_kwargs=None,
+         **kwargs
+     ):
+-        train_freq = (spi, "step")
+-        gradient_steps = spi
+-
+         policy_kwargs = policy_kwargs or {}
+         if not "linear_size" in policy_kwargs:
+             policy_kwargs["linear_size"] = 512
+@@ -47,14 +44,35 @@ class Rainbow(OffPolicyAlgorithm):
+             learning_starts=learning_starts,
+             batch_size=batch_size,
+             gamma=gamma,
+-            train_freq=train_freq,
+-            gradient_steps=gradient_steps,
++            train_freq=(1, "step"),  # placeholder; set from replay_ratio below
++            gradient_steps=1,
+             policy_kwargs=policy_kwargs,
+             support_multi_env = True,
+             **kwargs,
+         )
+ 
+-        self.spi = spi
++        # replay_ratio = gradient steps per environment transition. The Rainbow
++        # paper does one batch-32 update every 4 agent steps -> 0.25. Deriving
++        # train_freq / gradient_steps from n_envs keeps the ratio identical
++        # whatever the env count: with 64 envs that is 1 vector step followed by
++        # 16 gradient steps; with 1 env it is 1 gradient step every 4 steps.
++        assert replay_ratio > 0, "replay_ratio must be positive"
++        self.replay_ratio = replay_ratio
++        grads_per_vec_step = replay_ratio * self.n_envs
++        if grads_per_vec_step >= 1:
++            self.train_freq = (1, "step")
++            self.gradient_steps = round(grads_per_vec_step)
++        else:
++            self.train_freq = (round(1 / grads_per_vec_step), "step")
++            self.gradient_steps = 1
++        effective = self.gradient_steps / (self.train_freq[0] * self.n_envs)
++        if abs(effective - replay_ratio) / replay_ratio > 0.01:
++            import warnings
++            warnings.warn(
++                f"replay_ratio={replay_ratio} is not achievable exactly with "
++                f"{self.n_envs} envs; using {effective:.4g} "
++                f"(train_freq={self.train_freq[0]} steps, gradient_steps={self.gradient_steps})"
++            )
+         self.grad_steps = 0
+         self.replace_target_cnt = target_replace
+         self.Vmin = -10
+diff --git a/tests/test_rainbow.py b/tests/test_rainbow.py
+index e1269e1..10e1e11 100644
+--- a/tests/test_rainbow.py
++++ b/tests/test_rainbow.py
+@@ -414,10 +414,16 @@ class TestRegressionVsAgent:
+         assert np.isfinite(model_mean)
+ 
+     def test_agent_vs_rainbow_sanity(self):
++        # seed everything: this test compares action histograms of two
++        # independently-initialized noisy-net policies over only 300 steps, which
++        # is flaky under the loose threshold below unless made deterministic
++        torch.manual_seed(0)
++        np.random.seed(0)
++
+         env = make_env(1, "Pong", framestack=4, repeat_probs=0.0)
+ 
+-        obs_agent, _ = env.reset()
+-        obs_model, _ = env.reset()
++        obs_agent, _ = env.reset(seed=0)
++        obs_model, _ = env.reset(seed=0)
+ 
+         n_actions = env.action_space[0].n
+ 
+-- 
+2.52.0.windows.1
+
