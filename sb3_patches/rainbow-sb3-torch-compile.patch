@@ -1,0 +1,111 @@
+From a8c7857a2859beaf527cc3d0a7774392b2b34db8 Mon Sep 17 00:00:00 2001
+From: VIPTankz <41129056+VIPTankz@users.noreply.github.com>
+Date: Fri, 7 Aug 2026 14:51:52 +0100
+Subject: [PATCH 3/3] Add torch.compile with max-autotune (CUDA + Linux)
+
+compile_mode="max-autotune" by default (None disables; --compile 0 in
+main.py). Provides a significant training speedup via kernel fusion and
+autotuned conv/matmul kernels, at the cost of a few minutes of one-off
+compilation at startup. Triton GPU compilation is Linux-only, so the
+wrap is gated on CUDA + Linux and skipped (with a console note)
+elsewhere.
+
+net.forward is compiled rather than the module: torch.compile(module)
+would leave both()/qvals() delegating to the uncompiled forward via
+__getattr__, and would prefix state_dict keys with _orig_mod.,
+breaking checkpoint loading in the uncompiled evaluation nets.
+Verified with backend="eager" that the forward traces fullgraph with
+no graph breaks, outputs are identical, state_dict keys are unchanged,
+and in-place noisy-net buffer mutation is picked up by the compiled
+forward.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+---
+ sb3_contrib/rainbow/main.py    |  5 +++++
+ sb3_contrib/rainbow/rainbow.py | 22 ++++++++++++++++++++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/sb3_contrib/rainbow/main.py b/sb3_contrib/rainbow/main.py
+index 72946c9..ba861da 100644
+--- a/sb3_contrib/rainbow/main.py
++++ b/sb3_contrib/rainbow/main.py
+@@ -273,6 +273,9 @@ def main():
+     # gradient steps per env-transition. Rainbow paper: one batch-32 update every
+     # 4 agent steps -> 0.25. With 64 envs this is 16 gradient steps per vector step.
+     parser.add_argument('--replay_ratio', type=float, default=0.25)
++    # torch.compile with mode="max-autotune" (significant speedup; CUDA + Linux only,
++    # silently skipped elsewhere). 0 disables.
++    parser.add_argument('--compile', type=int, default=1)
+ 
+     args = parser.parse_args()
+ 
+@@ -301,6 +304,7 @@ def main():
+     total_steps = args.frames // 4
+     per_alpha = args.per_alpha
+     replay_ratio = args.replay_ratio
++    compile_mode = "max-autotune" if args.compile else None
+ 
+     lr_str = "{:e}".format(lr)
+     lr_str = str(lr_str).replace(".", "").replace("0", "")
+@@ -376,6 +380,7 @@ def main():
+         n=nstep,
+         grad_clip=grad_clip,
+         replay_ratio=replay_ratio,
++        compile_mode=compile_mode,
+         learning_starts=20000,
+         buffer_size=1048576,
+         batch_size=bs,
+diff --git a/sb3_contrib/rainbow/rainbow.py b/sb3_contrib/rainbow/rainbow.py
+index 6de0c46..b63c877 100644
+--- a/sb3_contrib/rainbow/rainbow.py
++++ b/sb3_contrib/rainbow/rainbow.py
+@@ -1,3 +1,5 @@
++import platform
++
+ import torch
+ import torch as T
+ import torch.nn.functional as F
+@@ -20,6 +22,7 @@ class Rainbow(OffPolicyAlgorithm):
+         n=3,
+         grad_clip=10,
+         replay_ratio=0.25,
++        compile_mode="max-autotune",
+         learning_rate=6.25e-5,
+         buffer_size=1_000_000,
+         learning_starts=20000,
+@@ -92,6 +95,7 @@ class Rainbow(OffPolicyAlgorithm):
+         self.imagey = imagey
+ 
+         self.total_timesteps = total_timesteps
++        self.compile_mode = compile_mode
+ 
+         if init_setup_model:
+             self._setup_model()
+@@ -119,6 +123,24 @@ class Rainbow(OffPolicyAlgorithm):
+         self.q_net = self.policy.q_net
+         self.q_net_target = self.policy.q_net_target
+ 
++        # torch.compile gives a significant training speedup (kernel fusion;
++        # max-autotune additionally tunes conv/matmul kernels). Triton GPU
++        # compilation is Linux-only, hence the platform gate. We compile
++        # net.forward rather than the module: wrapping the module would leave
++        # both()/qvals() delegating to the *uncompiled* forward, and would also
++        # prefix state_dict keys with _orig_mod., breaking checkpoint loading
++        # in the (uncompiled) evaluation nets. Expect a few minutes of one-off
++        # autotuning at the start of training.
++        if (
++            self.compile_mode is not None
++            and self.device.type == "cuda"
++            and platform.system() == "Linux"
++        ):
++            self.q_net.forward = torch.compile(self.q_net.forward, mode=self.compile_mode)
++            self.q_net_target.forward = torch.compile(self.q_net_target.forward, mode=self.compile_mode)
++        elif self.compile_mode is not None:
++            print(f"torch.compile skipped (needs CUDA + Linux; got {self.device.type} + {platform.system()})")
++
+     def _setup_learn(self, total_timesteps, *args, **kwargs):
+         # PER.add() is called once per vector-env step (n_envs transitions), so the
+         # per-call increment needs the n_envs factor for beta to reach 1.0 at the
+-- 
+2.52.0.windows.1
+

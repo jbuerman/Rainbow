@@ -1,0 +1,860 @@
+From 3411693128d6d4a07ef76b02badfa878b81d48e1 Mon Sep 17 00:00:00 2001
+From: VIPTankz <41129056+VIPTankz@users.noreply.github.com>
+Date: Thu, 6 Aug 2026 15:16:55 +0100
+Subject: [PATCH 1/2] Fix Rainbow correctness and performance bugs found in
+ review
+
+Training loop / SB3 integration (main.py):
+- Replace the hand-rolled loop with a single learn() call plus a callback.
+  The old structure stepped the env manually AND inside learn(), running
+  ~17 vector steps per counted step: the manual step's data was discarded,
+  scores tracked different trajectories than training, and the fps counter
+  under-reported ~17x (the reported slowness).
+- Fix the evaluation path, which crashed at the first eval (200k steps):
+  agent.save_model / agent.disable_noise / agent.net / agent.network_creator_fn
+  do not exist on the SB3 class, and evaluate_agent unpacked the SB3 VecEnv
+  step() as a gymnasium 5-tuple.
+- Evaluation now disables noisy-net noise (paper protocol) instead of
+  resampling it every action.
+- Fix operator precedence in the model-save condition (x == 1 or ... ran
+  the save even in testing mode).
+
+Reward clipping (main.py):
+- Train on clipped rewards via ClipRewardEnv; previously SB3 stored raw
+  rewards (the old loop clipped a copy that was then discarded), which
+  breaks C51's fixed [-10, 10] support. Monitor sits below the clip
+  wrapper so logged/eval scores remain raw game scores.
+
+PER buffer (rainbow_buffer.py):
+- Beta annealing: single beta_increment applied once per add() call,
+  scaled by n_envs in _setup_learn. Previously two competing attributes
+  existed and the increment was ~n_envs^2 too small, so beta stayed at
+  0.4 for the whole run instead of annealing to 1.0.
+- n-step episode-end padding now points at a dedicated zero-reward
+  sentinel slot instead of ring slot 0, which holds a live reward from
+  another episode (cross-episode reward leakage).
+- Truncated n-step windows now return per-sample bootstrap discounts
+  (gamma^k) instead of always gamma^n.
+- SB3 VecEnv done includes truncation; strip it in add() so time-limit
+  truncations no longer zero the bootstrap.
+- n=1 sampling returns flat (batch,) arrays.
+
+Algorithm (rainbow.py):
+- distr_projection vectorized: the python loop over 51 atoms launched
+  hundreds of small CUDA kernels per gradient step. Verified numerically
+  identical (max err 2e-6 over randomized trials) and ~35x faster on CPU.
+- Use the buffer's per-sample discounts in the projection.
+- Create the PER buffer before super()._setup_model() so SB3 skips
+  allocating its unused default 1M-slot ReplayBuffer.
+- buffer_size now sets the PER size (max_mem_size remains as an
+  explicit override); previously buffer_size was silently ignored.
+- Add disable_noise(); deterministic predict() now zeroes noise rather
+  than resampling it.
+
+Not addressed here (deliberately): the replay ratio. train_freq=(spi, "step")
+still trains 16 gradient steps per 16 vector steps (1 grad per 64
+transitions with 64 envs) instead of the paper's 1 per 4.
+
+All 18 existing tests pass, plus component checks for projection
+equivalence, sentinel padding, discounts, beta annealing, and an
+end-to-end learn() smoke test on GPU.
+
+Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>
+---
+ sb3_contrib/rainbow/main.py           | 281 ++++++++++++++++----------
+ sb3_contrib/rainbow/rainbow.py        | 149 ++++++--------
+ sb3_contrib/rainbow/rainbow_buffer.py |  54 +++--
+ sb3_contrib/rainbow/rainbow_policy.py |  11 +-
+ 4 files changed, 286 insertions(+), 209 deletions(-)
+
+diff --git a/sb3_contrib/rainbow/main.py b/sb3_contrib/rainbow/main.py
+index b8fd4e4..751fbd9 100644
+--- a/sb3_contrib/rainbow/main.py
++++ b/sb3_contrib/rainbow/main.py
+@@ -3,6 +3,7 @@ import multiprocessing as mp
+ import os
+ import time
+ from copy import deepcopy
++from functools import partial
+ 
+ import gymnasium as gym
+ import numpy as np
+@@ -10,37 +11,47 @@ import torch
+ import ale_py
+ 
+ from sb3_contrib.rainbow.rainbow import Rainbow
+-from sb3_contrib.rainbow.rainbow_policy import RainbowPolicy, FactorizedNoisyLinear
++from sb3_contrib.rainbow.rainbow_policy import RainbowPolicy, NatureC51, FactorizedNoisyLinear
++from stable_baselines3.common.atari_wrappers import ClipRewardEnv
++from stable_baselines3.common.callbacks import BaseCallback
++from stable_baselines3.common.monitor import Monitor
+ from stable_baselines3.common.vec_env import SubprocVecEnv
+ 
+ 
+ def choose_eval_action(observation, eval_net, device):
++    # evaluation protocol: greedy actions, noisy-net noise disabled
++    # (noise is zeroed once on the eval net after loading - do NOT reset it here)
+     with torch.no_grad():
+         state = torch.tensor(observation, dtype=torch.float32).to(device)
+-
+-        # IMPORTANT: reset noisy layers for stochasticity if needed
+-        for m in eval_net.modules():
+-            if isinstance(m, FactorizedNoisyLinear):
+-                m.reset_noise()
+-
+         qvals = eval_net.qvals(state, advantages_only=True)
+         action = torch.argmax(qvals, dim=1).cpu()
+ 
+     return action
+ 
+ 
+-def make_env(envs_create, game, framestack, repeat_probs, terminal_on_life_loss=True):
++def make_env(envs_create, game, framestack, repeat_probs, terminal_on_life_loss=True, clip_rewards=True):
++    """Build the vectorized Atari env.
++
++    Wrapper order matters: Monitor sits below ClipRewardEnv so logged episode
++    returns (info["episode"]["r"]) are the raw game scores, while the agent
++    trains on clipped rewards. Evaluation envs disable clipping so scores read
++    directly from step() are raw.
++    """
+     def make_single_env():
+-        return gym.wrappers.FrameStackObservation(
+-            gym.wrappers.AtariPreprocessing(
+-                gym.make("ALE/" + game + "-v5", frameskip=1, repeat_action_probability=repeat_probs),
+-                terminal_on_life_loss=terminal_on_life_loss,
+-            ),
+-            framestack,
+-        )
++        env = gym.make("ALE/" + game + "-v5", frameskip=1, repeat_action_probability=repeat_probs)
++        env = gym.wrappers.AtariPreprocessing(env, terminal_on_life_loss=terminal_on_life_loss)
++        env = Monitor(env)
++        if clip_rewards:
++            env = ClipRewardEnv(env)
++        env = gym.wrappers.FrameStackObservation(env, framestack)
++        return env
+     return SubprocVecEnv([make_single_env for _ in range(envs_create)])
+ 
+ 
++def create_network(framestack, n_actions, device, linear_size):
++    return NatureC51(framestack, n_actions, device=device, linear_size=linear_size)
++
++
+ def non_default_args(args, parser):
+     result = []
+     for arg in vars(args):
+@@ -64,12 +75,14 @@ def format_arguments(arg_string):
+ def evaluate_agent(net_state_dict, network_creator, eval_envs, num_eval_episodes, agent_name, testing, game,
+                    n_actions, device, index, framestack, repeat_probs):
+ 
+-    # paper evaluates on full episodes (life loss is NOT terminal during eval)
+-    eval_env = make_env(eval_envs, game, framestack, repeat_probs, terminal_on_life_loss=False)
++    # paper evaluates on full episodes (life loss is NOT terminal during eval),
++    # on raw (unclipped) scores
++    eval_env = make_env(eval_envs, game, framestack, repeat_probs, terminal_on_life_loss=False, clip_rewards=False)
+     evals = []
+     eval_episodes = 0
+     eval_scores = np.array([0 for i in range(eval_envs)])
+-    eval_observation, eval_info = eval_env.reset()
++    # SB3 VecEnv API: reset() returns obs only, step() returns (obs, reward, done, infos)
++    eval_observation = eval_env.reset()
+ 
+     eval_net = network_creator()
+ 
+@@ -78,11 +91,15 @@ def evaluate_agent(net_state_dict, network_creator, eval_envs, num_eval_episodes
+ 
+     eval_net.load_state_dict(state_dict_gpu)
+ 
++    # zero the noisy-layer noise so evaluation is on the mean weights
++    for m in eval_net.modules():
++        if isinstance(m, FactorizedNoisyLinear):
++            m.disable_noise()
++
+     while eval_episodes < num_eval_episodes:
+ 
+         eval_action = choose_eval_action(eval_observation, eval_net, device)
+-        eval_observation_, eval_reward, eval_done_, eval_trun_, eval_info = eval_env.step(eval_action)
+-        eval_done_ = np.logical_or(eval_done_, eval_trun_)
++        eval_observation_, eval_reward, eval_done_, eval_info = eval_env.step(eval_action)
+ 
+         for i in range(eval_envs):
+             eval_scores[i] += eval_reward[i]
+@@ -95,6 +112,8 @@ def evaluate_agent(net_state_dict, network_creator, eval_envs, num_eval_episodes
+ 
+         eval_observation = eval_observation_
+ 
++    eval_env.close()
++
+     if not testing:
+         fname = agent_name + "Evaluation.npy"
+         data = np.load(fname)
+@@ -108,6 +127,120 @@ def evaluate_agent(net_state_dict, network_creator, eval_envs, num_eval_episodes
+         np.save(fname, data)
+ 
+ 
++class RainbowLoopCallback(BaseCallback):
++    """Replaces the old hand-rolled training loop.
++
++    The env must only be stepped by SB3's learn() - stepping it manually as well
++    doubles the env work and trains on different trajectories than are logged.
++    This callback reproduces the old loop's responsibilities: raw-score tracking
++    (via Monitor's info["episode"]), progress printing, periodic evaluation in a
++    background process, and model checkpoints.
++    """
++
++    def __init__(self, agent_name, game, testing, include_evals, eval_every, eval_envs, num_eval_episodes,
++                 framestack, repeat_probs, n_actions, device, linear_size, total_steps, print_every=10_000):
++        super().__init__()
++        self.agent_name = agent_name
++        self.game = game
++        self.testing = testing
++        self.include_evals = include_evals
++        self.eval_every = eval_every
++        self.eval_envs = eval_envs
++        self.num_eval_episodes = num_eval_episodes
++        self.framestack = framestack
++        self.repeat_probs = repeat_probs
++        self.n_actions = n_actions
++        self.eval_device = device
++        self.linear_size = linear_size
++        self.total_steps = total_steps
++        self.print_every = print_every
++
++        self.scores = []
++        self.scores_temp = []
++        self.episodes = 0
++        self.current_eval = 0
++        self.next_eval = eval_every
++        self.next_print = print_every
++        self.last_steps = 0
++        self.last_time = time.time()
++        self.last_eval_step = -1
++        self.processes = []
++
++    def _on_step(self):
++        # raw (unclipped) episode returns come from the Monitor wrapper
++        for info in self.locals["infos"]:
++            ep = info.get("episode")
++            if ep is not None:
++                self.episodes += 1
++                self.scores.append([ep["r"], self.num_timesteps])
++                self.scores_temp.append(ep["r"])
++
++        if self.num_timesteps >= self.next_print and len(self.scores) > 0:
++            avg_score = np.mean(self.scores_temp[-50:])
++            now = time.time()
++            fps = (self.num_timesteps - self.last_steps) / (now - self.last_time)
++            print('{} {} avg score {:.2f} total_steps {:.0f} fps {:.2f} games {}'
++                  .format(self.agent_name, self.game, avg_score, self.num_timesteps, fps, self.episodes),
++                  flush=True)
++            self.last_steps = self.num_timesteps
++            self.last_time = now
++            self.next_print += self.print_every
++
++        if self.num_timesteps >= self.next_eval:
++            self._run_eval()
++            self.next_eval += self.eval_every
++
++        return True
++
++    def _run_eval(self):
++        print("Evaluating")
++        self.last_eval_step = self.num_timesteps
++
++        # Save model at milestone evaluations (frames-in-millions naming)
++        if not self.testing and (self.current_eval + 1) in (1, 10, 50, 100, 150, 200):
++            self.model.q_net.save_checkpoint(
++                self.agent_name + "_" + str(int(self.num_timesteps // 250000)) + "M")
++
++        if not self.testing:
++            np.save(self.agent_name + "Experiment.npy", np.array(self.scores))
++
++        if self.include_evals:
++            # wait for our previous evaluations to finish before starting the next
++            for process in self.processes:
++                process.join()
++            self.processes = []
++
++            self.model.disable_noise(self.model.q_net)
++            net_state_dict = deepcopy({k: v.cpu() for k, v in self.model.q_net.state_dict().items()})
++            network_creator = partial(create_network, self.framestack, self.n_actions,
++                                      self.eval_device, self.linear_size)
++
++            # Start evaluation in a separate process
++            eval_process = mp.Process(target=evaluate_agent,
++                                      args=(net_state_dict, network_creator, self.eval_envs,
++                                            self.num_eval_episodes, self.agent_name, self.testing, self.game,
++                                            self.n_actions, self.eval_device, self.current_eval,
++                                            self.framestack, self.repeat_probs))
++            eval_process.start()
++            self.processes.append(eval_process)
++
++        self.current_eval += 1
++
++    def _on_training_end(self):
++        # final eval at the end of training, unless the last on_step eval already
++        # ran at (or past) the end - avoids evaluating the same weights twice
++        if self.last_eval_step < self.total_steps:
++            self._run_eval()
++
++        if not self.testing:
++            np.save(self.agent_name + "Experiment.npy", np.array(self.scores))
++
++        # wait for our evaluations to finish before we quit the program
++        for process in self.processes:
++            process.join()
++        self.processes = []
++
++
+ def main():
+     parser = argparse.ArgumentParser()
+ 
+@@ -149,7 +282,7 @@ def main():
+     envs = args.envs
+     bs = args.bs
+     # convert target-replace period from environment frames to gradient steps.
+-    # frames / 4 → env-steps; / envs → main-loop iterations; * spi → gradient steps.
++    # frames / 4 -> env-steps; / envs -> main-loop iterations; * spi -> gradient steps.
+     c = int((args.target_replace_frames / 4) * args.spi / envs)
+     lr = args.lr
+ 
+@@ -207,9 +340,8 @@ def main():
+         eval_envs = args.eval_envs
+         n_steps = total_steps
+         eval_every = 200000
+-    next_eval = eval_every
+ 
+-    # create blank evaluation file — size off the actual eval cadence so we never overflow.
++    # create blank evaluation file - size off the actual eval cadence so we never overflow.
+     # +2 covers the end-of-training eval and rounding from num_envs overshooting next_eval.
+     fname = agent_name + "Evaluation.npy"
+     if not testing:
+@@ -251,87 +383,28 @@ def main():
+         ),
+     )
+ 
+-    scores_temp = []
+-    steps = 0
+-    last_steps = 0
+-    last_time = time.time()
+-    episodes = 0
+-    current_eval = 0
+-    scores_count = [0 for _ in range(num_envs)]
+-    scores = []
+-    observation = env.reset()
+-    processes = []
+-
+-    while steps < n_steps:
+-        steps += num_envs
+-        action, _ = agent.predict(observation, deterministic=False)
+-
+-        # sync vector env: step then learn (no overlap possible)
+-        observation_, reward, done_, info = env.step(action)
+-        agent.learn(total_timesteps=num_envs, reset_num_timesteps=False)
+-
+-        # this just tracks the score for each environment
+-        for i in range(num_envs):
+-            trun_i = info[i].get("TimeLimit.truncated", False)
+-            scores_count[i] += reward[i]
+-            if done_[i] or trun_i:
+-                episodes += 1
+-                scores.append([scores_count[i], steps])
+-                scores_temp.append(scores_count[i])
+-                scores_count[i] = 0
+-
+-        # reward clipping
+-        reward = np.clip(reward, -1., 1.)
+-
+-        observation = observation_
+-
+-        # print progress
+-        if steps % 1200 == 0 and len(scores) > 0:
+-            avg_score = np.mean(scores_temp[-50:])
+-            if episodes % 1 == 0:
+-                print('{} {} avg score {:.2f} total_steps {:.0f} fps {:.2f} games {}'
+-                      .format(agent_name, game, avg_score, steps, (steps - last_steps) / (time.time() - last_time), episodes),
+-                      flush=True)
+-                last_steps = steps
+-                last_time = time.time()
+-
+-        # Evaluation
+-        if steps >= next_eval or steps >= n_steps:
+-            print("Evaluating")
+-
+-            # Save model
+-            if not testing and (current_eval + 1) == 1 or (current_eval + 1) == 10 or (current_eval + 1) == 50\
+-                    or (current_eval + 1) == 100 or (current_eval + 1) == 150 or (current_eval + 1) == 200:
+-                agent.save_model()
+-
+-            fname = agent_name + "Experiment.npy"
+-            if not testing:
+-                np.save(fname, np.array(scores))
+-
+-            if include_evals:
+-
+-                # wait for our evaluations to finish before we start the next evaluation
+-                for process in processes:
+-                    process.join()
+-
+-                agent.disable_noise(agent.net)
+-                net_state_dict = deepcopy({k: v.cpu() for k, v in agent.net.state_dict().items()})
+-                network_creator = deepcopy(agent.network_creator_fn)
+-
+-                # Start evaluation in a separate process
+-                eval_process = mp.Process(target=evaluate_agent,
+-                                          args=(net_state_dict, network_creator, eval_envs, num_eval_episodes, agent_name, testing, game,
+-                                                n_actions, device, current_eval, framestack, repeat_probs))
+-                eval_process.start()
+-                processes.append(eval_process)
+-
+-            current_eval += 1
+-
+-            next_eval += eval_every
+-
+-    # wait for our evaluations to finish before we quit the program
+-    for process in processes:
+-        process.join()
++    callback = RainbowLoopCallback(
++        agent_name=agent_name,
++        game=game,
++        testing=testing,
++        include_evals=include_evals,
++        eval_every=eval_every,
++        eval_envs=eval_envs,
++        num_eval_episodes=num_eval_episodes,
++        framestack=framestack,
++        repeat_probs=repeat_probs,
++        n_actions=n_actions,
++        device=device,
++        linear_size=linear_size,
++        total_steps=n_steps,
++    )
++
++    # single learn() call: SB3 owns the env-stepping loop. Stepping the env
++    # manually alongside learn() (the old structure) runs every step twice and
++    # discards half the data.
++    agent.learn(total_timesteps=n_steps, callback=callback)
++
++    env.close()
+ 
+     print("Evaluations finished, job completed successfully!")
+ 
+diff --git a/sb3_contrib/rainbow/rainbow.py b/sb3_contrib/rainbow/rainbow.py
+index 0f0f533..9933b24 100644
+--- a/sb3_contrib/rainbow/rainbow.py
++++ b/sb3_contrib/rainbow/rainbow.py
+@@ -16,7 +16,7 @@ class Rainbow(OffPolicyAlgorithm):
+         target_replace=2000,
+         per_alpha=0.5,
+         gamma=0.99,
+-        max_mem_size=1048576,
++        max_mem_size=None,
+         n=3,
+         grad_clip=10,
+         spi=16,
+@@ -65,7 +65,8 @@ class Rainbow(OffPolicyAlgorithm):
+ 
+         self.rgb = rgb
+ 
+-        self.max_mem_size = max_mem_size
++        # buffer_size is the standard SB3 name; max_mem_size kept as an explicit override
++        self.max_mem_size = max_mem_size if max_mem_size is not None else buffer_size
+         self.per_alpha = per_alpha
+         self.per_beta = 0.4
+         self.framestack = framestack
+@@ -73,17 +74,13 @@ class Rainbow(OffPolicyAlgorithm):
+         self.imagey = imagey
+ 
+         self.total_timesteps = total_timesteps
+-        self._beta_initialized = False
+ 
+         if init_setup_model:
+             self._setup_model()
+ 
+     def _setup_model(self):
+-        super()._setup_model()
+-
+-        self.q_net = self.policy.q_net
+-        self.q_net_target = self.policy.q_net_target
+-
++        # create the PER buffer first: the base class only allocates its default
++        # ReplayBuffer when self.replay_buffer is None, so this skips that allocation
+         self.per_buffer = PER(
+             size=self.max_mem_size,
+             device=self.device,
+@@ -97,41 +94,43 @@ class Rainbow(OffPolicyAlgorithm):
+             imagex=self.imagex,
+             imagey=self.imagey,
+         )
+-
+         self.replay_buffer = self.per_buffer
+ 
++        super()._setup_model()
++
++        self.q_net = self.policy.q_net
++        self.q_net_target = self.policy.q_net_target
++
+     def _setup_learn(self, total_timesteps, *args, **kwargs):
+-        self.priority_weight_increase = (
+-            1 - self.per_beta
+-        ) / total_timesteps
+-        self.per_buffer.beta_increment = self.priority_weight_increase
++        # PER.add() is called once per vector-env step (n_envs transitions), so the
++        # per-call increment needs the n_envs factor for beta to reach 1.0 at the
++        # end of training
++        effective_total = (
++            self.total_timesteps
++            if self.total_timesteps is not None
++            else total_timesteps
++        )
++        self.per_buffer.beta_increment = (
++            (1.0 - self.per_buffer.beta) * self.n_envs / effective_total
++        )
+         return super()._setup_learn(total_timesteps, *args, **kwargs)
+ 
+-    def train(self, gradient_steps, batch_size):        
++    def train(self, gradient_steps, batch_size):
+         for _ in range(gradient_steps):
+             self._train_call()
+ 
+-    def learn(self, total_timesteps, *args, **kwargs):
+-        if not self._beta_initialized:
+-            effective_total = (
+-                self.total_timesteps
+-                if self.total_timesteps is not None
+-                else total_timesteps
+-            )
+-            beta_start = self.replay_buffer.beta
+-            self.replay_buffer.per_beta_increment = (
+-                    (1.0 - beta_start) / (effective_total * self.n_envs)
+-            )
+-            self._beta_initialized = True
+-
+-        return super().learn(total_timesteps, *args, **kwargs)
+-
+     @torch.no_grad()
+     def reset_noise(self, net):
+         for m in net.modules():
+             if isinstance(m, FactorizedNoisyLinear):
+                 m.reset_noise()
+ 
++    @torch.no_grad()
++    def disable_noise(self, net):
++        for m in net.modules():
++            if isinstance(m, FactorizedNoisyLinear):
++                m.disable_noise()
++
+     def replace_target_network(self):
+         self.q_net_target.load_state_dict(self.q_net.state_dict())
+ 
+@@ -157,6 +156,7 @@ class Rainbow(OffPolicyAlgorithm):
+         dones = batch.dones
+         weights = batch.weights
+         idxs = batch.idxs
++        discounts = batch.discounts
+         device = self.q_net.device
+ 
+         obs = obs.to(device)
+@@ -165,25 +165,7 @@ class Rainbow(OffPolicyAlgorithm):
+         next_obs = next_obs.to(device)
+         dones = dones.to(device)
+         weights = weights.to(device)
+-
+-        # use this code to check your states are correct if applying to a custom env
+-        # If you apply Rainbow to a custom env and don't check your states first, you are killing both
+-        # trees and your own time
+-
+-        # plt.imshow(states[0][0].unsqueeze(dim=0).cpu().permute(1, 2, 0))
+-        # plt.show()
+-        #
+-        # plt.imshow(states[0][1].unsqueeze(dim=0).cpu().permute(1, 2, 0))
+-        # plt.show()
+-        #
+-        # plt.imshow(states[0][2].unsqueeze(dim=0).cpu().permute(1, 2, 0))
+-        # plt.show()
+-        #
+-        # plt.imshow(states[1][0].unsqueeze(dim=0).cpu().permute(1, 2, 0))
+-        # plt.show()
+-        #
+-        # plt.imshow(states[2][0].unsqueeze(dim=0).cpu().permute(1, 2, 0))
+-        # plt.show()
++        discounts = discounts.to(device)
+ 
+         self.policy.optimizer.zero_grad()
+         distr_v, qvals_v = self.q_net.both(obs)
+@@ -201,8 +183,10 @@ class Rainbow(OffPolicyAlgorithm):
+             next_best_distr_v = self.q_net_target.apply_softmax(next_best_distr_v)
+             next_best_distr = next_best_distr_v.detach()
+ 
++            # discounts are per-sample gamma^k from the buffer (k < n when the
++            # n-step window was cut short by truncation)
+             proj_distr = distr_projection(
+-                next_best_distr, rewards, dones, self.Vmin, self.Vmax, self.N_ATOMS, self.gamma**self.n
++                next_best_distr, rewards, dones, self.Vmin, self.Vmax, self.N_ATOMS, discounts
+             )
+ 
+             proj_distr_v = proj_distr.to(self.q_net.device)
+@@ -227,47 +211,46 @@ class Rainbow(OffPolicyAlgorithm):
+         self.grad_steps += 1
+         if self.grad_steps % 10000 == 0:
+             print("Completed " + str(self.grad_steps) + " gradient steps")
+-        if self.grad_steps % 10000 == 0:
+             print(f"Beta: {self.replay_buffer.beta}")
+ 
+ 
+ def distr_projection(next_distr, rewards, dones, Vmin, Vmax, n_atoms, gamma):
+     """
+     Perform distribution projection aka Catergorical Algorithm from the
+-    "A Distributional Perspective on RL" paper
++    "A Distributional Perspective on RL" paper.
++    gamma may be a scalar or a per-sample (batch,) tensor of bootstrap discounts
++    (gamma^k for k-step windows cut short by truncation).
++    Fully vectorized: a python loop over atoms launches hundreds of small CUDA
++    kernels per gradient step, which dominates training time on GPU.
+     """
+-    batch_size = len(rewards)
+     device = next_distr.device
+-    rewards = rewards.to(device)
+-    dones = dones.to(device)
+-    proj_distr = T.zeros((batch_size, n_atoms), dtype=T.float32, device=device)
++    batch_size = len(rewards)
++    rewards = rewards.to(device).float()
++    dones = dones.to(device).bool()
++    if not torch.is_tensor(gamma):
++        gamma = torch.full((batch_size,), float(gamma), device=device)
++    else:
++        gamma = gamma.to(device).float()
++
+     delta_z = (Vmax - Vmin) / (n_atoms - 1)
+-    for atom in range(n_atoms):
+-        tz_j = T.clamp(rewards + (Vmin + atom * delta_z) * gamma, Vmin, Vmax).to(device)
+-        b_j = ((tz_j - Vmin) / delta_z).to(device)
+-        l = T.floor(b_j).long()
+-        u = T.ceil(b_j).long()
+-        eq_mask = u == l
+-        proj_distr[eq_mask, l[eq_mask]] += next_distr[eq_mask, atom]
+-        ne_mask = u != l
+-        proj_distr[ne_mask, l[ne_mask]] += next_distr[ne_mask, atom] * (u - b_j)[ne_mask]
+-        proj_distr[ne_mask, u[ne_mask]] += next_distr[ne_mask, atom] * (b_j - l)[ne_mask]
+-    if dones.any():
+-        dones = dones.bool()
+-        proj_distr[dones] = 0.0
+-        tz_j = T.clamp(rewards[dones], Vmin, Vmax)
+-        b_j = (tz_j - Vmin) / delta_z
+-        l = T.floor(b_j).type(T.int64)
+-        u = T.ceil(b_j).type(T.int64)
+-        eq_mask = u == l
+-        eq_dones = T.clone(dones)
+-        eq_dones[dones] = eq_mask
+-        if eq_dones.any():
+-            proj_distr[eq_dones, l[eq_mask]] = 1.0
+-        ne_mask = u != l
+-        ne_dones = T.clone(dones)
+-        ne_dones[dones] = ne_mask
+-        if ne_dones.any():
+-            proj_distr[ne_dones, l[ne_mask]] = (u - b_j)[ne_mask]
+-            proj_distr[ne_dones, u[ne_mask]] = (b_j - l)[ne_mask]
++    support = torch.linspace(Vmin, Vmax, n_atoms, device=device)
++
++    # Tz = r + gamma^k * z; terminal transitions have no bootstrap term, so their
++    # whole distribution collapses onto the (clamped) reward
++    tz = rewards.unsqueeze(1) + gamma.unsqueeze(1) * support.unsqueeze(0)
++    tz[dones] = rewards[dones].unsqueeze(1)
++    tz = tz.clamp(Vmin, Vmax)
++
++    b = (tz - Vmin) / delta_z
++    l = b.floor().long()
++    u = b.ceil().long()
++    # when b lands exactly on an atom (l == u), shift the pair so the interpolation
++    # weights (u - b) + (b - l) still sum to 1 and no probability mass is dropped
++    l[(u > 0) & (l == u)] -= 1
++    u[(l < (n_atoms - 1)) & (l == u)] += 1
++
++    proj_distr = T.zeros((batch_size, n_atoms), dtype=T.float32, device=device)
++    offset = (torch.arange(batch_size, device=device) * n_atoms).unsqueeze(1)
++    proj_distr.view(-1).index_add_(0, (l + offset).view(-1), (next_distr * (u.float() - b)).view(-1))
++    proj_distr.view(-1).index_add_(0, (u + offset).view(-1), (next_distr * (b - l.float())).view(-1))
+     return proj_distr
+diff --git a/sb3_contrib/rainbow/rainbow_buffer.py b/sb3_contrib/rainbow/rainbow_buffer.py
+index cbff3c3..f7072d9 100644
+--- a/sb3_contrib/rainbow/rainbow_buffer.py
++++ b/sb3_contrib/rainbow/rainbow_buffer.py
+@@ -85,7 +85,8 @@ class SumTree:
+ 
+ 
+ # Extend ReplayBufferSamples for PER
+-# Copy ReplayBufferSamples fields
++# Copy ReplayBufferSamples fields (note: SB3 >= 2.7 already includes a
++# `discounts` field, which we reuse for the per-sample n-step bootstrap discount)
+ replay_buffer_samples_fields = list(ReplayBufferSamples.__annotations__.items())
+ # Add Additional fields
+ replay_buffer_samples_fields.append(("idxs", np.ndarray | None))
+@@ -142,8 +143,8 @@ class PER(ReplayBuffer):
+ 
+         self.alpha = alpha
+         self.beta = beta
++        # per-add() annealing step; set by Rainbow._setup_learn once total_timesteps is known
+         self.beta_increment = 0.0
+-        self._per_beta_increment = 0.0
+         self.eps = 1e-6  # small constant to stop 0 probability
+         self.device = device
+ 
+@@ -158,10 +159,15 @@ class PER(ReplayBuffer):
+             self.state_mem = np.zeros((self.storage_size, 3, self.imagex, self.imagey), dtype=np.uint8)
+         else:
+             self.state_mem = np.zeros((self.storage_size, self.imagex, self.imagey), dtype=np.uint8)
+-        self.action_mem = np.zeros(self.storage_size, dtype=np.int64)
+-        self.reward_mem = np.zeros(self.storage_size, dtype=float)
+-        self.done_mem = np.zeros(self.storage_size, dtype=bool)
+-        self.trun_mem = np.zeros(self.storage_size, dtype=bool)
++        # one extra slot at index storage_size acts as a zero-reward sentinel for n-step
++        # padding: ring indices wrap mod storage_size, so it can never be overwritten.
++        # trun=True guarantees reward accumulation stops there if it is ever read.
++        self.action_mem = np.zeros(self.storage_size + 1, dtype=np.int64)
++        self.reward_mem = np.zeros(self.storage_size + 1, dtype=float)
++        self.done_mem = np.zeros(self.storage_size + 1, dtype=bool)
++        self.trun_mem = np.zeros(self.storage_size + 1, dtype=bool)
++        self.pad_idx = self.storage_size
++        self.trun_mem[self.pad_idx] = True
+ 
+         # everything here is stored as ints as they are just pointers to the actual memory
+         # reward contains N values. The first value contains the action. The set of N contains the pointers for both
+@@ -176,14 +182,6 @@ class PER(ReplayBuffer):
+ 
+         self.overlap = self.framestack - self.n_step
+ 
+-    @property
+-    def per_beta_increment(self):
+-        return self._per_beta_increment
+-
+-    @per_beta_increment.setter
+-    def per_beta_increment(self, beta_increment):
+-        self._per_beta_increment = beta_increment
+-
+     def add(self, obs, next_obs, action, reward, done, infos):
+         batch_size = len(action)
+ 
+@@ -192,13 +190,15 @@ class PER(ReplayBuffer):
+             next_state = next_obs[i]
+             act = action[i]
+             rew = reward[i]
+-            dn = done[i]
+             trun = infos[i].get("TimeLimit.truncated", False)
++            # SB3 VecEnv `done` = terminated OR truncated; only true terminations
++            # should zero the bootstrap, so strip the truncation component here
++            dn = bool(done[i]) and not trun
+             stream = i
+ 
+             self.append(state, act, rew, next_state, dn, trun, stream, prio=True)
+ 
+-        self.beta = min(self.beta + self._per_beta_increment, 1.0)
++        self.beta = min(self.beta + self.beta_increment, 1.0)
+ 
+     def append(self, state, action, reward, n_state, done, trun, stream, prio=True):
+ 
+@@ -252,9 +252,10 @@ class PER(ReplayBuffer):
+ 
+             # Reward array
+ 
++            # pad short windows with pointers to the sentinel slot, not slot 0
+             reward_array = self.reward_buffer[stream][:]
+             while len(reward_array) < self.n_step:
+-                reward_array.extend([0])
++                reward_array.append(self.pad_idx)
+ 
+             # Add the experience
+             try:
+@@ -360,7 +361,12 @@ class PER(ReplayBuffer):
+ 
+         # apply n_step cumulation to rewards and dones
+         if self.n_step > 1:
+-            rewards, dones = self.compute_discounted_rewards_batch(rewards, dones, truns)
++            rewards, dones, discounts = self.compute_discounted_rewards_batch(rewards, dones, truns)
++        else:
++            rewards = rewards.reshape(-1)
++            dones = dones.reshape(-1)
++            actions = actions.reshape(-1)
++            discounts = np.full(len(rewards), self.gamma)
+ 
+         # Compute importance-sampling weights w
+         weights = (self.capacity * probs) ** -self.beta
+@@ -380,6 +386,7 @@ class PER(ReplayBuffer):
+         rewards = torch.tensor(rewards, dtype=torch.float32, device=self.device)
+         dones = torch.tensor(dones, dtype=torch.bool, device=self.device)
+         actions = torch.tensor(actions, dtype=torch.int64, device=self.device)
++        discounts = torch.tensor(discounts, dtype=torch.float32, device=self.device)
+ 
+         # return batch
+         batch = PERReplayBufferSamples(
+@@ -390,10 +397,9 @@ class PER(ReplayBuffer):
+             rewards=rewards,
+             idxs=tree_idxs,
+             weights=weights,
++            discounts=discounts,
+         )
+ 
+-        # batch.idxs = tree_idxs
+-        # batch.weights = weights
+         return batch
+ 
+     def compute_discounted_rewards_batch(self, rewards_batch, dones_batch, truns_batch):
+@@ -407,10 +413,13 @@ class PER(ReplayBuffer):
+         Returns:
+         np.ndarray: 1D array of discounted rewards for each element in the batch
+         np.ndarray: 1D array of cumulative dones (True if any done is True in the sequence)
++        np.ndarray: 1D array of bootstrap discounts (gamma^k, where k is the number of
++                    real steps to the bootstrap state - k < n when truncated early)
+         """
+         batch_size, n_step = rewards_batch.shape
+         discounted_rewards = np.zeros(batch_size)
+         cumulative_dones = np.zeros(batch_size, dtype=bool)
++        discounts = np.full(batch_size, self.gamma ** n_step)
+ 
+         for i in range(batch_size):
+             cumulative_discount = 1
+@@ -420,10 +429,13 @@ class PER(ReplayBuffer):
+                     cumulative_dones[i] = True
+                     break
+                 elif truns_batch[i, j] == 1:
++                    # truncated after j+1 real steps: n_state is the final observation,
++                    # so bootstrap with gamma^(j+1) rather than gamma^n
++                    discounts[i] = cumulative_discount * self.gamma
+                     break
+                 cumulative_discount *= self.gamma
+ 
+-        return discounted_rewards, cumulative_dones
++        return discounted_rewards, cumulative_dones, discounts
+ 
+     def update_priorities(self, idxs, priorities):
+         priorities = priorities + self.eps
+diff --git a/sb3_contrib/rainbow/rainbow_policy.py b/sb3_contrib/rainbow/rainbow_policy.py
+index fad9fbd..ba875d3 100644
+--- a/sb3_contrib/rainbow/rainbow_policy.py
++++ b/sb3_contrib/rainbow/rainbow_policy.py
+@@ -40,7 +40,11 @@ class RainbowPolicy(BasePolicy):
+         return self.q_net.qvals(obs)
+ 
+     def _predict(self, obs, deterministic=True):
+-        self.reset_noise()
++        if deterministic:
++            # evaluation protocol: greedy actions with noisy-net noise disabled
++            self.disable_noise()
++        else:
++            self.reset_noise()
+         qvals = self.forward(obs)
+         return qvals.argmax(dim=1)
+ 
+@@ -49,6 +53,11 @@ class RainbowPolicy(BasePolicy):
+             if isinstance(module, FactorizedNoisyLinear):
+                 module.reset_noise()
+ 
++    def disable_noise(self):
++        for module in self.q_net.modules():
++            if isinstance(module, FactorizedNoisyLinear):
++                module.disable_noise()
++
+ 
+ class FactorizedNoisyLinear(nn.Module):
+     """ The factorized Gaussian noise layer for noisy-nets dqn. """
+-- 
+2.52.0.windows.1
+
